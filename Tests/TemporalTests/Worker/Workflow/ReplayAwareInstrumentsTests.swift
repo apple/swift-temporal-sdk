@@ -12,6 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+import InMemoryTracing
 import Metrics
 import MetricsTestKit
 import ServiceContextModule
@@ -96,7 +97,7 @@ struct ReplayAwareInstrumentsTests {
 
     @Test
     func spanRecordsThroughTheWrappedTracerOutsideAWorkflow() throws {
-        let backend = TestTracer()
+        let backend = InMemoryTracer()
         let tracer = ReplayAwareTracer(underlying: backend)
 
         let span = tracer.startSpan("charge-card")
@@ -107,30 +108,37 @@ struct ReplayAwareInstrumentsTests {
             Issue.record("expected a recording span outside a workflow, got \(span)")
             return
         }
-        #expect(backend.getSpan(ofOperation: "charge-card") != nil)
+        let recorded = try #require(backend.finishedSpan(named: "charge-card"))
+        #expect(recorded.attributes["amount"]?.toSpanAttribute() == .int64(42))
     }
 
+    /// The wrapper forwards propagation untouched, so a context injected through it and extracted back
+    /// again carries the same trace.
     @Test
     func propagationStillWorksThroughTheWrapper() throws {
-        let backend = TestTracer()
+        let backend = InMemoryTracer()
         let tracer = ReplayAwareTracer(underlying: backend)
 
-        var context = ServiceContext.topLevel
-        context.traceID = "trace-abc"
+        let span = tracer.startSpan("outbound-call")
+        defer { span.end() }
 
         var carrier: [String: String] = [:]
-        tracer.inject(context, into: &carrier, using: DictionaryInjector())
+        tracer.inject(span.context, into: &carrier, using: DictionaryInjector())
+        #expect(carrier[InMemoryTracer.traceIDKey] != nil)
+        #expect(carrier[InMemoryTracer.spanIDKey] != nil)
 
         var extracted = ServiceContext.topLevel
         tracer.extract(carrier, into: &extracted, using: DictionaryExtractor())
 
-        #expect(extracted.traceID == "trace-abc")
+        var roundTripped: [String: String] = [:]
+        tracer.inject(extracted, into: &roundTripped, using: DictionaryInjector())
+        #expect(roundTripped == carrier)
     }
 
     /// A span started while replaying takes everything written to it and keeps none of it.
     @Test
     func suppressedSpanDiscardsEverythingWrittenToIt() throws {
-        let span = ReplayAwareSpan<TestSpan>.suppressed(
+        let span = ReplayAwareSpan<InMemorySpan>.suppressed(
             NoOpTracer.NoOpSpan(context: .topLevel)
         )
 

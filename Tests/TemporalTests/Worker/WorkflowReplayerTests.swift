@@ -193,9 +193,10 @@ extension TestServerDependentTests {
 
         // MARK: - Metrics and tracing
 
-        /// A handler made while replaying is still registered with the backend — it has to be, because the
-        /// same handler keeps being used once the workflow catches up and runs live. What replay drops is
-        /// the values recorded through it.
+        /// A handler made while replaying is still registered with the backend.
+        ///
+        /// It has to be: the same handler keeps being used once the workflow catches up and runs live, so
+        /// what replay drops is the values recorded through it, not the handler itself.
         @Test
         func replayDoesNotRecordWorkflowMetricsByDefault() async throws {
             let instruments = try await Self.replayInstrumentedWorkflow()
@@ -216,20 +217,20 @@ extension TestServerDependentTests {
         func replayDoesNotStartWorkflowSpansByDefault() async throws {
             let instruments = try await Self.replayInstrumentedWorkflow()
 
-            #expect(instruments.tracer.getSpan(ofOperation: InstrumentedWorkflow.spanName) == nil)
+            #expect(instruments.tracer.finishedSpan(named: InstrumentedWorkflow.spanName) == nil)
         }
 
         @Test
         func replayStartsWorkflowSpansWhenEnabled() async throws {
             let instruments = try await Self.replayInstrumentedWorkflow(enableTracingInReplay: true)
 
-            #expect(instruments.tracer.getSpan(ofOperation: InstrumentedWorkflow.spanName) != nil)
+            #expect(instruments.tracer.finishedSpan(named: InstrumentedWorkflow.spanName) != nil)
         }
 
         private static func replayInstrumentedWorkflow(
             enableMetricsInReplay: Bool = false,
             enableTracingInReplay: Bool = false
-        ) async throws -> (metrics: TestMetrics, tracer: TestTracer) {
+        ) async throws -> (metrics: TestMetrics, tracer: InMemoryTracer) {
             let history = try await withTestWorkerAndClient(workflows: [InstrumentedWorkflow.self]) {
                 taskQueue,
                 client in
@@ -249,7 +250,7 @@ extension TestServerDependentTests {
 
             // Bound for the replay alone, so the original execution above records nowhere near these.
             let metrics = TestMetrics()
-            let tracer = TestTracer()
+            let tracer = InMemoryTracer()
             let replayer = WorkflowReplayer(configuration: configuration)
             let result = try await withMetricsFactory(metrics) {
                 try await withTracer(tracer) {
