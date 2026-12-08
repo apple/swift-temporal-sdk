@@ -68,7 +68,8 @@ package final class BridgeWorker: BridgeWorkerProtocol {
         maxHeartbeatThrottleIntervalMs: UInt64,
         // –– Misc ––
         nexusTaskPollerBehavior: TemporalWorker.Configuration.PollerBehavior,
-        gracefulShutdownPeriodMs: UInt64
+        gracefulShutdownPeriodMs: UInt64,
+        pluginNames: [String]
     ) throws {
         var bridgeTuner = TemporalCoreTunerHolder()
         bridgeTuner.workflow_slot_supplier = .init(tuner.workflowSlotSupplier)
@@ -95,7 +96,8 @@ package final class BridgeWorker: BridgeWorkerProtocol {
             activityTaskPollerBehavior: activityTaskPollerBehavior,
             nexusTaskPollerBehavior: nexusTaskPollerBehavior,
             nondeterminismAsWorkflowFail: nondeterminismAsWorkflowFail,
-            nondeterminismTypes: nondeterminismAsWorkflowFailForTypes
+            nondeterminismTypes: nondeterminismAsWorkflowFailForTypes,
+            pluginNames: pluginNames
         ) { workerOptions in
             let maybeWorker = temporal_core_worker_new(
                 client.client,
@@ -142,7 +144,8 @@ package final class BridgeWorker: BridgeWorkerProtocol {
             defaultHeartbeatThrottleIntervalMs: configuration.defaultHeartbeatThrottleInterval.milliseconds,
             maxHeartbeatThrottleIntervalMs: configuration.maxHeartbeatThrottleInterval.milliseconds,
             nexusTaskPollerBehavior: configuration.nexusTaskPollerBehavior,
-            gracefulShutdownPeriodMs: configuration.gracefulShutdownPeriod.milliseconds
+            gracefulShutdownPeriodMs: configuration.gracefulShutdownPeriod.milliseconds,
+            pluginNames: configuration.plugins.map(\.name)
         )
     }
 

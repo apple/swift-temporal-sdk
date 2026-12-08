@@ -36,6 +36,7 @@ extension BridgeWorker {
         nexusTaskPollerBehavior: TemporalWorker.Configuration.PollerBehavior,
         nondeterminismAsWorkflowFail: Bool,
         nondeterminismTypes: [String],
+        pluginNames: [String],
         _ body: (UnsafePointer<TemporalCoreWorkerOptions>) throws -> T
     ) rethrows -> T {
         try namespace.withByteArrayRef { namespaceRef in
@@ -46,41 +47,43 @@ extension BridgeWorker {
                             try workflowTaskPollerBehavior.withPollerBehaviorOptions { workflowTaskPollerBehaviorRef in
                                 try activityTaskPollerBehavior.withPollerBehaviorOptions { activityTaskPollerBehaviorRef in
                                     try nexusTaskPollerBehavior.withPollerBehaviorOptions { nexusTaskPollerBehaviorRef in
-                                        var opts = TemporalCoreWorkerOptions(
-                                            namespace_: namespaceRef,
-                                            task_queue: taskQueueRef,
-                                            versioning_strategy: versioningStrategyRef,
-                                            identity_override: identityRef,
-                                            max_cached_workflows: maxCachedWorkflows,
-                                            tuner: tuner,
-                                            task_types: TemporalCoreWorkerTaskTypes(
-                                                enable_workflows: hasWorkflows,
-                                                enable_local_activities: hasWorkflows && hasActivities,
-                                                enable_remote_activities: hasActivities,
-                                                enable_nexus: false  // TODO: Support nexus
-                                            ),
-                                            sticky_queue_schedule_to_start_timeout_millis: stickyQueueTimeoutMs,
-                                            max_heartbeat_throttle_interval_millis: maxHeartbeatThrottleIntervalMs,
-                                            default_heartbeat_throttle_interval_millis: defaultHeartbeatThrottleIntervalMs,
-                                            max_activities_per_second: maxActivitiesPerSecond,
-                                            max_task_queue_activities_per_second: maxTaskQueueActivitiesPerSecond,
-                                            graceful_shutdown_period_millis: gracefulShutdownMs,
-                                            workflow_task_poller_behavior: workflowTaskPollerBehaviorRef,
-                                            nonsticky_to_sticky_poll_ratio: nonstickyToStickyRatio,
-                                            activity_task_poller_behavior: activityTaskPollerBehaviorRef,
-                                            nexus_task_poller_behavior: nexusTaskPollerBehaviorRef,
-                                            nondeterminism_as_workflow_fail: nondeterminismAsWorkflowFail,
-                                            nondeterminism_as_workflow_fail_for_types: nondetArray,
-                                            plugins: .init(),
-                                            storage_drivers: .init(),
-                                            // NOTE: Mirrors the Core SDK defaults (`WorkerConfig::disable_payload_error_limit`
-                                            // and `WorkerConfig::max_eager_activity_reservations_per_workflow_task`) until
-                                            // these are exposed as configurable options.
-                                            disable_payload_error_limit: false,
-                                            max_eager_activity_reservations_per_workflow_task: 3
-                                        )
+                                        return try pluginNames.withByteArrayRefArray { pluginsArray in
+                                            var opts = TemporalCoreWorkerOptions(
+                                                namespace_: namespaceRef,
+                                                task_queue: taskQueueRef,
+                                                versioning_strategy: versioningStrategyRef,
+                                                identity_override: identityRef,
+                                                max_cached_workflows: maxCachedWorkflows,
+                                                tuner: tuner,
+                                                task_types: TemporalCoreWorkerTaskTypes(
+                                                    enable_workflows: hasWorkflows,
+                                                    enable_local_activities: hasWorkflows && hasActivities,
+                                                    enable_remote_activities: hasActivities,
+                                                    enable_nexus: false  // TODO: Support nexus
+                                                ),
+                                                sticky_queue_schedule_to_start_timeout_millis: stickyQueueTimeoutMs,
+                                                max_heartbeat_throttle_interval_millis: maxHeartbeatThrottleIntervalMs,
+                                                default_heartbeat_throttle_interval_millis: defaultHeartbeatThrottleIntervalMs,
+                                                max_activities_per_second: maxActivitiesPerSecond,
+                                                max_task_queue_activities_per_second: maxTaskQueueActivitiesPerSecond,
+                                                graceful_shutdown_period_millis: gracefulShutdownMs,
+                                                workflow_task_poller_behavior: workflowTaskPollerBehaviorRef,
+                                                nonsticky_to_sticky_poll_ratio: nonstickyToStickyRatio,
+                                                activity_task_poller_behavior: activityTaskPollerBehaviorRef,
+                                                nexus_task_poller_behavior: nexusTaskPollerBehaviorRef,
+                                                nondeterminism_as_workflow_fail: nondeterminismAsWorkflowFail,
+                                                nondeterminism_as_workflow_fail_for_types: nondetArray,
+                                                plugins: pluginsArray,
+                                                storage_drivers: .init(),
+                                                // NOTE: Mirrors the Core SDK defaults (`WorkerConfig::disable_payload_error_limit`
+                                                // and `WorkerConfig::max_eager_activity_reservations_per_workflow_task`) until
+                                                // these are exposed as configurable options.
+                                                disable_payload_error_limit: false,
+                                                max_eager_activity_reservations_per_workflow_task: 3
+                                            )
 
-                                        return try body(&opts)
+                                            return try body(&opts)
+                                        }
                                     }
                                 }
                             }

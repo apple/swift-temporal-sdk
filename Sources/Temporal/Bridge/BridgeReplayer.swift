@@ -37,11 +37,13 @@ package final class BridgeReplayer: Sendable {
     ///   - runtime: The bridge runtime to use.
     ///   - namespace: The namespace for replay context.
     ///   - taskQueue: The task queue for replay context.
+    ///   - pluginNames: The names of the replayer's plugins.
     /// - Throws: An error if the replayer cannot be created.
     init(
         runtime: BridgeRuntime,
         namespace: String,
-        taskQueue: String
+        taskQueue: String,
+        pluginNames: [String]
     ) throws {
         self.runtime = runtime
 
@@ -58,7 +60,8 @@ package final class BridgeReplayer: Sendable {
         let result = Self.withReplayerOptions(
             namespace: namespace,
             taskQueue: taskQueue,
-            tuner: tuner
+            tuner: tuner,
+            pluginNames: pluginNames
         ) { options in
             temporal_core_worker_replayer_new(runtime.runtime, options)
         }
@@ -196,6 +199,7 @@ package final class BridgeReplayer: Sendable {
         namespace: String,
         taskQueue: String,
         tuner: TemporalCoreTunerHolder,
+        pluginNames: [String],
         _ body: (UnsafePointer<TemporalCoreWorkerOptions>) throws -> T
     ) rethrows -> T {
         try namespace.withByteArrayRef { namespaceRef in
@@ -215,41 +219,43 @@ package final class BridgeReplayer: Sendable {
                             autoscaling: nil
                         )
 
-                        var opts = TemporalCoreWorkerOptions(
-                            namespace_: namespaceRef,
-                            task_queue: taskQueueRef,
-                            versioning_strategy: versioningStrategy,
-                            identity_override: emptyRef,
-                            max_cached_workflows: 1,
-                            tuner: tuner,
-                            task_types: TemporalCoreWorkerTaskTypes(
-                                enable_workflows: true,
-                                enable_local_activities: false,
-                                enable_remote_activities: false,
-                                enable_nexus: false
-                            ),
-                            sticky_queue_schedule_to_start_timeout_millis: 10_000,
-                            max_heartbeat_throttle_interval_millis: 60_000,
-                            default_heartbeat_throttle_interval_millis: 30_000,
-                            max_activities_per_second: 0,
-                            max_task_queue_activities_per_second: 0,
-                            graceful_shutdown_period_millis: 0,
-                            workflow_task_poller_behavior: pollerBehavior,
-                            nonsticky_to_sticky_poll_ratio: 0.2,
-                            activity_task_poller_behavior: pollerBehavior,
-                            nexus_task_poller_behavior: pollerBehavior,
-                            nondeterminism_as_workflow_fail: true,
-                            nondeterminism_as_workflow_fail_for_types: .init(),
-                            plugins: .init(),
-                            storage_drivers: .init(),
-                            // NOTE: Mirrors the Core SDK defaults (`WorkerConfig::disable_payload_error_limit`
-                            // and `WorkerConfig::max_eager_activity_reservations_per_workflow_task`) until
-                            // these are exposed as configurable options.
-                            disable_payload_error_limit: false,
-                            max_eager_activity_reservations_per_workflow_task: 3
-                        )
+                        return try pluginNames.withByteArrayRefArray { pluginsArray in
+                            var opts = TemporalCoreWorkerOptions(
+                                namespace_: namespaceRef,
+                                task_queue: taskQueueRef,
+                                versioning_strategy: versioningStrategy,
+                                identity_override: emptyRef,
+                                max_cached_workflows: 1,
+                                tuner: tuner,
+                                task_types: TemporalCoreWorkerTaskTypes(
+                                    enable_workflows: true,
+                                    enable_local_activities: false,
+                                    enable_remote_activities: false,
+                                    enable_nexus: false
+                                ),
+                                sticky_queue_schedule_to_start_timeout_millis: 10_000,
+                                max_heartbeat_throttle_interval_millis: 60_000,
+                                default_heartbeat_throttle_interval_millis: 30_000,
+                                max_activities_per_second: 0,
+                                max_task_queue_activities_per_second: 0,
+                                graceful_shutdown_period_millis: 0,
+                                workflow_task_poller_behavior: pollerBehavior,
+                                nonsticky_to_sticky_poll_ratio: 0.2,
+                                activity_task_poller_behavior: pollerBehavior,
+                                nexus_task_poller_behavior: pollerBehavior,
+                                nondeterminism_as_workflow_fail: true,
+                                nondeterminism_as_workflow_fail_for_types: .init(),
+                                plugins: pluginsArray,
+                                storage_drivers: .init(),
+                                // NOTE: Mirrors the Core SDK defaults (`WorkerConfig::disable_payload_error_limit`
+                                // and `WorkerConfig::max_eager_activity_reservations_per_workflow_task`) until
+                                // these are exposed as configurable options.
+                                disable_payload_error_limit: false,
+                                max_eager_activity_reservations_per_workflow_task: 3
+                            )
 
-                        return try body(&opts)
+                            return try body(&opts)
+                        }
                     }
                 }
             }

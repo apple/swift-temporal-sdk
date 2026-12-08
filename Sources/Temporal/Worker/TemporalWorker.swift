@@ -74,9 +74,15 @@ public final class TemporalWorker: Service, Sendable {
             AnyUInt8GRPCClient
         >
 
+    /// The worker configuration after plugins have been applied.
+    private let configuration: Configuration
+
     /// Creates a Temporal worker with the specified configuration and registrations.
     ///
     /// The worker automatically sets up gRPC client interceptors for tracing, metrics, and logging.
+    ///
+    /// Activities and workflows from plugins set on ``Configuration/plugins`` are registered
+    /// alongside the ones passed here.
     ///
     /// - Parameters:
     ///   - configuration: The worker configuration including namespace, task queue, and
@@ -87,6 +93,9 @@ public final class TemporalWorker: Service, Sendable {
     ///   - activities: Additional standalone activity definitions to register alongside container
     ///   activities.
     ///   - workflows: The workflow types to register with this worker for task processing.
+    ///
+    /// - Warning: Registrations are not deduplicated. If you pass an activity or workflow here
+    ///   and a plugin registers the same name, it's an error.
     public init<each Container: ActivityContainer, Transport: ClientTransport>(
         configuration: Configuration,
         transport: Transport,
@@ -94,12 +103,16 @@ public final class TemporalWorker: Service, Sendable {
         activities: [any ActivityDefinition] = [],
         workflows: [any WorkflowDefinition.Type] = []
     ) {
+        var configuration = configuration
+        configuration.applyPlugins()
+
+        self.configuration = configuration
         self.implementation = GenericTemporalWorker(
             configuration: configuration,
             transport: transport,
             activityContainers: repeat each activityContainers,
-            activities: activities,
-            workflows: workflows
+            activities: activities + configuration.plugins.flatMap(\.activities),
+            workflows: workflows + configuration.plugins.flatMap(\.workflows)
         )
     }
 
@@ -124,7 +137,7 @@ public final class TemporalWorker: Service, Sendable {
             application's entry point.
             """
     )
-    public init<each Container: ActivityContainer, Transport: ClientTransport>(
+    public convenience init<each Container: ActivityContainer, Transport: ClientTransport>(
         configuration: Configuration,
         transport: Transport,
         activityContainers: repeat each Container,
@@ -132,7 +145,7 @@ public final class TemporalWorker: Service, Sendable {
         workflows: [any WorkflowDefinition.Type] = [],
         logger: Logger
     ) {
-        self.implementation = GenericTemporalWorker(
+        self.init(
             configuration: configuration,
             transport: transport,
             activityContainers: repeat each activityContainers,
@@ -144,12 +157,23 @@ public final class TemporalWorker: Service, Sendable {
     /// Starts the worker and begins polling for workflow and activity tasks.
     ///
     /// This method suspends indefinitely until the worker is shut down or an error occurs.
+    /// Each plugin's ``WorkerPlugin/run(worker:next:)`` wraps the run.
     public func run() async throws {
-        try await self.implementation.run()
+        try await applyWorkerRunChain(
+            plugins: self.configuration.plugins[...],
+            worker: self
+        ) { worker in
+            try await worker.implementation.run()
+        }
     }
 
     package func run(bridgeRuntime: BridgeRuntime) async throws {
-        try await self.implementation.run(bridgeRuntime: bridgeRuntime)
+        try await applyWorkerRunChain(
+            plugins: self.configuration.plugins[...],
+            worker: self
+        ) { worker in
+            try await worker.implementation.run(bridgeRuntime: bridgeRuntime)
+        }
     }
 }
 

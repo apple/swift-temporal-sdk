@@ -38,7 +38,8 @@ package final class WorkflowHistoryRunner: Sendable {
         self.bridgeReplayer = try BridgeReplayer(
             runtime: self.runtime,
             namespace: configuration.namespace,
-            taskQueue: configuration.taskQueue
+            taskQueue: configuration.taskQueue,
+            pluginNames: configuration.plugins.map(\.name)
         )
     }
 
