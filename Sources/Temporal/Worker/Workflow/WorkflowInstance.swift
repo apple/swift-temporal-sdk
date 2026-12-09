@@ -123,12 +123,33 @@ struct WorkflowInstance: Sendable {
         // 6. Continue from 4. until all wait conditions are checked
 
         // 1.
+        // An activation without an initialize job or with undecodable search attributes points
+        // to a problem in the SDK or the server, so these always fail the workflow task.
+        guard case .initializeWorkflow(let initializeWorkflow) = activation.jobs.first?.variant else {
+            try await self.failWorkflowTask(
+                activation: activation,
+                error: ArgumentError(
+                    message: "Expected first job to be initialize workflow job"
+                )
+            )
+            return
+        }
+        let searchAttributes: SearchAttributeCollection
+        do {
+            searchAttributes = try .init(initializeWorkflow.searchAttributes)
+        } catch {
+            try await self.failWorkflowTask(activation: activation, error: error)
+            return
+        }
+
         let executionState: WorkflowExecutionState<Workflow>
         let input: WorkflowTaskExecutorIsolatedBox<Workflow.Input>
         do {
             (executionState, input) = try await Self.$isOnWorkflowInstance.withValue(true) {
                 try await self.initializeWorkflow(
-                    activation,
+                    initializeWorkflow,
+                    activation: activation,
+                    searchAttributes: searchAttributes,
                     workflowType: workflowType
                 )
             }
@@ -215,23 +236,20 @@ struct WorkflowInstance: Sendable {
 
     /// Initializes the workflow.
     private func initializeWorkflow<Workflow: WorkflowDefinition>(
-        _ activation: Coresdk.WorkflowActivation.WorkflowActivation,
+        _ initializeWorkflow: Coresdk.WorkflowActivation.InitializeWorkflow,
+        activation: Coresdk.WorkflowActivation.WorkflowActivation,
+        searchAttributes: SearchAttributeCollection,
         workflowType: Workflow.Type
     ) async throws -> (WorkflowExecutionState<Workflow>, WorkflowTaskExecutorIsolatedBox<Workflow.Input>) {
-        guard case .initializeWorkflow(let initializeWorkflow) = activation.jobs.first?.variant else {
-            throw ArgumentError(
-                message: "Expected first job to be initialize workflow job"
-            )
-        }
         let input = try self.payloadConverter.convertPayloads(
             initializeWorkflow.arguments,
             as: (Workflow.Input).self
         )
 
         // Initially setting memo, search attributes and random seed.
-        try Self.$isOnWorkflowInstance.withValue(true) {
+        Self.$isOnWorkflowInstance.withValue(true) {
             self.stateMachine.setMemo(initializeWorkflow.memo.fields.mapValues { .init($0) })
-            self.stateMachine.setSearchAttributes(try .init(initializeWorkflow.searchAttributes))
+            self.stateMachine.setSearchAttributes(searchAttributes)
             self.stateMachine.updateRandomnessSeed(initializeWorkflow.randomnessSeed)
         }
 
@@ -438,6 +456,27 @@ struct WorkflowInstance: Sendable {
         Self.$isOnWorkflowInstance.withValue(true) {
             stateMachine.activate(with: activation)
         }
+    }
+
+    /// Fails the workflow task of the activation with the error.
+    private func failWorkflowTask(
+        activation: Coresdk.WorkflowActivation.WorkflowActivation,
+        error: any Error
+    ) async throws {
+        let failure = self.failureConverter.convertError(
+            error,
+            payloadConverter: self.payloadConverter
+        )
+        try await self.workflowWorkerCompleteWorkflowActivation(
+            .with {
+                $0.runID = activation.runID
+                $0.status = .failed(
+                    .with {
+                        $0.failure = failure
+                    }
+                )
+            }
+        )
     }
 
     /// Completes the activation by sending the response to the worker.
