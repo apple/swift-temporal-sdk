@@ -80,7 +80,9 @@ public protocol WorkflowDefinition: Sendable {
     /// macro. Defaults to an empty array.
     ///
     /// If you implement this yourself, declare it as `[any Error.Type]`. A property with an inferred
-    /// type such as `[MyError.Type]` doesn't satisfy this requirement and is ignored.
+    /// type such as `[MyError.Type]` doesn't satisfy this requirement and is ignored. In a type
+    /// annotated with `@Workflow`, the macro reports such a declaration as an error, but it can't
+    /// check declarations in extensions or in types that conform without the macro.
     static var failureErrorTypes: [any Error.Type] { get }
 
     /// Creates a new workflow instance.

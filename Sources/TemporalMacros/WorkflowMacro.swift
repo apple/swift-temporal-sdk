@@ -32,6 +32,19 @@ public struct WorkflowMacro: ExtensionMacro, MemberMacro, MemberAttributeMacro {
         var severity: DiagnosticSeverity { .error }
     }
 
+    struct FailureErrorTypesTypeError: DiagnosticMessage {
+        var message: String {
+            "'failureErrorTypes' must be declared as '[any Error.Type]', otherwise it doesn't satisfy the 'WorkflowDefinition' requirement and is ignored"
+        }
+        var diagnosticID: MessageID { MessageID(domain: "WorkflowMacro", id: "failure_error_types_type") }
+        var severity: DiagnosticSeverity { .error }
+    }
+
+    struct FailureErrorTypesTypeFixIt: FixItMessage {
+        var message: String { "Declare 'failureErrorTypes' as '[any Error.Type]'" }
+        var fixItID: MessageID { MessageID(domain: "WorkflowMacro", id: "failure_error_types_type") }
+    }
+
     public static func expansion(
         of node: AttributeSyntax,
         attachedTo declaration: some DeclGroupSyntax,
@@ -224,6 +237,9 @@ public struct WorkflowMacro: ExtensionMacro, MemberMacro, MemberAttributeMacro {
                 }
                 """
             )
+        } else {
+            // With the macro argument, the compiler already reports a member declaration as a redeclaration.
+            Self.diagnoseFailureErrorTypesDeclarations(in: declaration, context: context)
         }
 
         var emptyInitDecl: InitializerDeclSyntax?
@@ -257,6 +273,124 @@ public struct WorkflowMacro: ExtensionMacro, MemberMacro, MemberAttributeMacro {
         }
 
         return messageHandlerDecls + failureErrorTypesDecls + (DeclSyntax(emptyInitDecl).map { [$0] } ?? [])
+    }
+
+    /// Diagnoses static `failureErrorTypes` members whose type provably isn't `[any Error.Type]`.
+    ///
+    /// Such a member doesn't satisfy the `WorkflowDefinition` requirement and is silently ignored.
+    private static func diagnoseFailureErrorTypesDeclarations(
+        in declaration: some DeclGroupSyntax,
+        context: some MacroExpansionContext
+    ) {
+        let errorTypeArray = TypeSyntax("[any Error.Type]")
+        for member in declaration.memberBlock.members {
+            guard let variableDecl = member.decl.as(VariableDeclSyntax.self),
+                variableDecl.modifiers.contains(where: { $0.name.tokenKind == .keyword(.static) })
+            else {
+                continue
+            }
+            for binding in variableDecl.bindings
+            where binding.pattern.as(IdentifierPatternSyntax.self)?.identifier.text == "failureErrorTypes" {
+                if let typeAnnotation = binding.typeAnnotation {
+                    guard Self.isArrayOfNonErrorMetatypes(typeAnnotation.type) else { continue }
+                    context.diagnose(
+                        Diagnostic(
+                            node: Syntax(typeAnnotation.type),
+                            message: FailureErrorTypesTypeError(),
+                            fixIt: .replace(
+                                message: FailureErrorTypesTypeFixIt(),
+                                oldNode: typeAnnotation.type,
+                                newNode: errorTypeArray.with(\.trailingTrivia, typeAnnotation.type.trailingTrivia)
+                            )
+                        )
+                    )
+                } else {
+                    // Without an annotation, only an array literal of `X.self` elements provably infers
+                    // a different type. Coercions with `as` or other expressions may well be correct.
+                    guard let array = binding.initializer?.value.as(ArrayExprSyntax.self),
+                        !array.elements.isEmpty,
+                        array.elements.allSatisfy({
+                            $0.expression.as(MemberAccessExprSyntax.self)?.declName.baseName.tokenKind == .keyword(.self)
+                        })
+                    else {
+                        continue
+                    }
+                    var fixedBinding = binding
+                    fixedBinding.pattern = binding.pattern.trimmed
+                    fixedBinding.typeAnnotation = TypeAnnotationSyntax(
+                        colon: .colonToken(trailingTrivia: .space),
+                        type: errorTypeArray.with(\.trailingTrivia, binding.pattern.trailingTrivia)
+                    )
+                    context.diagnose(
+                        Diagnostic(
+                            node: Syntax(binding),
+                            message: FailureErrorTypesTypeError(),
+                            fixIt: .replace(
+                                message: FailureErrorTypesTypeFixIt(),
+                                oldNode: binding,
+                                newNode: fixedBinding
+                            )
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    /// Returns whether the type is an array of metatypes whose instance type provably isn't `any Error`,
+    /// such as `[MyError.Type]`, `Array<MyError.Type>` or `[(any Error).Type]`.
+    private static func isArrayOfNonErrorMetatypes(_ type: TypeSyntax) -> Bool {
+        let elementType: TypeSyntax
+        if let arrayType = type.as(ArrayTypeSyntax.self) {
+            elementType = arrayType.element
+        } else if let genericArguments = Self.arrayGenericArguments(of: type),
+            genericArguments.count == 1,
+            case .type(let argumentType) = genericArguments.first!.argument
+        {
+            elementType = argumentType
+        } else {
+            return false
+        }
+
+        // `any X.Type` is `any` applied to the metatype `X.Type`.
+        var metatypeType = elementType
+        if let someOrAnyType = elementType.as(SomeOrAnyTypeSyntax.self) {
+            guard someOrAnyType.someOrAnySpecifier.tokenKind == .keyword(.any) else { return false }
+            metatypeType = someOrAnyType.constraint
+        }
+        guard let metatype = metatypeType.as(MetatypeTypeSyntax.self),
+            metatype.metatypeSpecifier.tokenKind == .keyword(.Type)
+        else {
+            return false
+        }
+
+        let baseType = metatype.baseType
+        if let identifierType = baseType.as(IdentifierTypeSyntax.self), identifierType.genericArgumentClause == nil {
+            return identifierType.name.text != "Error"
+        }
+        if let memberType = baseType.as(MemberTypeSyntax.self), memberType.genericArgumentClause == nil {
+            return memberType.name.text != "Error"
+        }
+        // `(any X).Type` is the metatype of the existential itself, never `any Error.Type`.
+        if let tupleType = baseType.as(TupleTypeSyntax.self), tupleType.elements.count == 1,
+            tupleType.elements.first!.type.as(SomeOrAnyTypeSyntax.self)?.someOrAnySpecifier.tokenKind == .keyword(.any)
+        {
+            return true
+        }
+        return false
+    }
+
+    /// Returns the generic arguments if the type is spelled `Array<...>` or `Swift.Array<...>`.
+    private static func arrayGenericArguments(of type: TypeSyntax) -> GenericArgumentListSyntax? {
+        if let identifierType = type.as(IdentifierTypeSyntax.self), identifierType.name.text == "Array" {
+            return identifierType.genericArgumentClause?.arguments
+        }
+        if let memberType = type.as(MemberTypeSyntax.self), memberType.name.text == "Array",
+            memberType.baseType.as(IdentifierTypeSyntax.self)?.name.text == "Swift"
+        {
+            return memberType.genericArgumentClause?.arguments
+        }
+        return nil
     }
 
     public static func expansion(
