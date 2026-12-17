@@ -50,9 +50,9 @@ package struct BridgeClient: ~Copyable, Sendable {
             let queue = WorkerClientQueue<[UInt8]>()
 
             // Start gRPC client and queue
-            // Neither of these is expected to fail. Shutdown only occurs if the provided
-            // `handleBridgeClient` closure throws, which it does on cancellation after
-            // everything has been shut down (gRPC client no longer needed).
+            // Neither of these is expected to fail. Shutdown only occurs once the provided
+            // `handleBridgeClient` closure returns or throws, which it does on graceful shutdown or
+            // cancellation after everything has been shut down (gRPC client no longer needed).
             group.addTask {
                 // Block cancellation from propagating.
                 try await Task {
