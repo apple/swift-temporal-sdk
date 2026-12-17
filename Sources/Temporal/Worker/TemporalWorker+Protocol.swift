@@ -37,6 +37,8 @@ package protocol TemporalWorkerProtocol: Service, Sendable {
     /// Run the worker with a specific runtime.
     ///
     /// - Parameter bridgeRuntime: The runtime to initialize the worker with.
+    /// - Throws: `CancellationError` when the worker is cancelled without a graceful shutdown, or other errors
+    /// during startup, operation, or shutdown.
     func run(bridgeRuntime: BridgeRuntime) async throws
 }
 

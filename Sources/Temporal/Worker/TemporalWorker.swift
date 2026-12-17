@@ -143,7 +143,11 @@ public final class TemporalWorker: Service, Sendable {
 
     /// Starts the worker and begins polling for workflow and activity tasks.
     ///
-    /// This method suspends indefinitely until the worker is shut down or an error occurs.
+    /// This method suspends indefinitely until the worker is shut down or an error occurs. It returns once a
+    /// graceful shutdown completed.
+    ///
+    /// - Throws: `CancellationError` when the task running the worker is cancelled without a graceful shutdown,
+    /// or any other error that occurs during startup, operation, or shutdown.
     public func run() async throws {
         try await self.implementation.run()
     }
@@ -245,9 +249,10 @@ where
     /// Runs the Temporal worker to process activities and workflows.
     ///
     /// Creates a new `BridgeRuntime` internally and uses it to start the worker.
-    /// Suspends until cancellation or graceful shutdown.
+    /// Suspends until cancellation or graceful shutdown. Returns once a graceful shutdown completed.
     ///
-    /// - Throws: An error when the worker is cancelled, or other errors during startup or operation.
+    /// - Throws: `CancellationError` when the worker is cancelled without a graceful shutdown, or other errors
+    /// during startup, operation, or shutdown.
     package func run() async throws {
         try await self.run(
             bridgeRuntime: .init(
@@ -260,10 +265,11 @@ where
     /// Runs the Temporal worker to process activities and workflows.
     ///
     /// Uses the provided `BridgeRuntime` to start the worker.
-    /// Suspends until cancellation or graceful shutdown.
+    /// Suspends until cancellation or graceful shutdown. Returns once a graceful shutdown completed.
     ///
     /// - Parameter bridgeRuntime: The bridge runtime to use for initializing the worker.
-    /// - Throws: An error when the worker is cancelled, or other errors during startup or operation.
+    /// - Throws: `CancellationError` when the worker is cancelled without a graceful shutdown, or other errors
+    /// during startup, operation, or shutdown.
     package func run(bridgeRuntime: BridgeRuntime) async throws {
         try await withLogger(
             mergingMetadata: [
@@ -285,6 +291,7 @@ where
             configuration: self.configuration
         ) { client in
             var optionalWorker: BridgeWorker?
+            var runError: (any Error)?
 
             do {
                 let worker = try BridgeWorker(
@@ -322,32 +329,37 @@ where
                     workflowWorker: workflowWorker
                 )
             } catch {
-                // Activity and workflow worker have shutdown, now finalize it.
-                if let worker = optionalWorker {
-                    logger.debug("Finalizing shut down of Temporal worker")
-                    do {
-                        try await worker.finalizeShutdown()
-                    } catch {
-                        // Swallow the error so that we can finish shutdown.
-                        logger.warning(
-                            "Temporal worker failed finalizing shutdown",
-                            metadata: [
-                                LoggingKeys.errorType: "\(type(of: error))",
-                                LoggingKeys.errorMessage: "\(error)",
-                            ]
-                        )
-                    }
-                    logger.debug("Finished shutting down bridge worker.")
-                }
+                runError = error
+            }
 
-                logger.debug("Shut down task queue and worker client.")
-                throw error
+            // Activity and workflow worker have shutdown, now finalize it.
+            if let worker = optionalWorker {
+                logger.debug("Finalizing shut down of Temporal worker")
+                do {
+                    try await worker.finalizeShutdown()
+                } catch {
+                    // Swallow the error so that we can finish shutdown.
+                    logger.warning(
+                        "Temporal worker failed finalizing shutdown",
+                        metadata: [
+                            LoggingKeys.errorType: "\(type(of: error))",
+                            LoggingKeys.errorMessage: "\(error)",
+                        ]
+                    )
+                }
+                logger.debug("Finished shutting down bridge worker.")
+            }
+
+            logger.debug("Shut down task queue and worker client.")
+            if let runError {
+                throw runError
             }
         }
     }
 
-    // NOTE: The only way for this to return is by throwing
-    // an error since the run methods should infinitely loop.
+    // NOTE: The run methods of the workers loop infinitely, so they only ever end by throwing. Once the bridge worker
+    // is shut down, that's a `CancellationError`. This returns if that was due to a graceful shutdown, and throws
+    // the error otherwise.
     func runWorkersIgnoringCancellation(
         worker: BridgeWorker,
         activityWorker: ActivityWorker?,
@@ -372,7 +384,7 @@ where
                         }
 
                         if isRunningForShutdown {
-                            try await group.waitForAll()
+                            try await Self.waitForShutdown(of: &group)
                         } else {
                             // Wait for one of the tasks to fail and then initiate shutdown.
                             logger.debug("Waiting for cancellation or graceful shutdown of Temporal worker")
@@ -386,6 +398,9 @@ where
                                         LoggingKeys.errorMessage: "\(error)",
                                     ]
                                 )
+                                // Check this before draining. A worker that stopped for another reason didn't shut down
+                                // gracefully, even if a graceful shutdown is triggered while it drains.
+                                let isGracefulShutdown = error is CancellationError && Task.isShuttingDownGracefully
                                 worker.initiateShutdown()
 
                                 // If the poll task actually completed with an exception to cause this shutdown, we need
@@ -393,12 +408,21 @@ where
                                 // messages: https://github.com/temporalio/sdk-dotnet/blob/5b15fb8523879db47c3442cf3cfc739643d1ed14/src/Temporalio/Worker/TemporalWorker.cs#L345
                                 // TODO: Add a timeout when waiting for all?
                                 logger.debug("Rerunning workers to clean up and finish work.")
-                                try? await self.runWorkersIgnoringCancellation(
-                                    worker: worker,
-                                    activityWorker: activityWorker,
-                                    workflowWorker: workflowWorker,
-                                    isRunningForShutdown: true
-                                )
+                                do {
+                                    try await self.runWorkersIgnoringCancellation(
+                                        worker: worker,
+                                        activityWorker: activityWorker,
+                                        workflowWorker: workflowWorker,
+                                        isRunningForShutdown: true
+                                    )
+                                    if isGracefulShutdown {
+                                        try await Self.waitForShutdown(of: &group)
+                                        return
+                                    }
+                                } catch {
+                                    // Otherwise swallow the error, the one that caused the shut down is thrown below.
+                                    if isGracefulShutdown { throw error }
+                                }
                                 logger.debug(
                                     "Finished rerunning workers for cleanup. Throwing back error.",
                                     metadata: [
@@ -417,6 +441,21 @@ where
                 logger.debug("Initiating shut down of Temporal worker")
                 worker.initiateShutdown()
             }
+        }
+    }
+
+    /// Waits for the activity and workflow workers in the group to end after the bridge worker was shut down.
+    ///
+    /// - Throws: The first error other than the `CancellationError` that the workers end with once shut down.
+    private static func waitForShutdown(of group: inout ThrowingTaskGroup<Void, any Error>) async throws {
+        var shutdownError: (any Error)?
+        while let result = await group.nextResult() {
+            if case .failure(let error) = result, !(error is CancellationError) {
+                shutdownError = shutdownError ?? error
+            }
+        }
+        if let shutdownError {
+            throw shutdownError
         }
     }
 }
