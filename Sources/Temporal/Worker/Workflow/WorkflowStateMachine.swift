@@ -154,7 +154,55 @@ struct WorkflowStateMachine: ~Copyable {
             /// The random number generator.
             var randomNumberGenerator: PCGRandomNumberGenerator
         }
+
+        /// The state once the workflow is removed from the cache.
+        ///
+        /// No activation resolves an await anymore, so every await fails right away with
+        /// ``WorkflowRemovedFromCacheError`` and the workflow can unwind. Only the values the non-throwing
+        /// getters still return are kept.
+        struct RemovedFromCache: ~Copyable {
+            /// Whether or not the last activation was replaying past events.
+            var isReplaying: Bool
+
+            /// The timestamp of the last activation.
+            var now: Date
+
+            /// Whether continue as new was suggested.
+            var continueAsNewSuggested: Bool
+
+            /// The reasons why continue as new was suggested.
+            var suggestContinueAsNewReasons: [SuggestContinueAsNewReason]
+
+            /// Number of events in the history.
+            var currentHistoryLength: Int
+
+            /// Size of the history in bytes.
+            var currentHistorySize: Int
+
+            /// Patches that have been detected.
+            var patchesNotified: Set<String>
+
+            /// Cached results for patches already processed.
+            var patchesMemoized: [String: Bool]
+
+            /// The current memo.
+            var memo: [String: TemporalRawValue]
+
+            /// The current search attribute key-value pairs.
+            var searchAttributes: SearchAttributeCollection
+
+            /// The current details of the workflow execution.
+            var currentDetails: String?
+
+            /// The deployment version of the last task.
+            var currentDeploymentVersion: DeploymentVersion?
+
+            /// The random number generator.
+            var randomNumberGenerator: PCGRandomNumberGenerator
+        }
+
         case active(Active)
+        case removedFromCache(RemovedFromCache)
     }
 
     private var state: State = .active(
@@ -205,6 +253,10 @@ struct WorkflowStateMachine: ~Copyable {
             active.nextTimerSequenceNumber += 1
             self = .init(state: .active(active))
             return sequenceNumber
+        case .removedFromCache(let removed):
+            // Nothing is stored or sent under this number anymore.
+            self = .init(state: .removedFromCache(removed))
+            return 0
         }
     }
 
@@ -215,6 +267,10 @@ struct WorkflowStateMachine: ~Copyable {
             active.nextActivitySequenceNumber += 1
             self = .init(state: .active(active))
             return sequenceNumber
+        case .removedFromCache(let removed):
+            // Nothing is stored or sent under this number anymore.
+            self = .init(state: .removedFromCache(removed))
+            return 0
         }
     }
 
@@ -225,6 +281,10 @@ struct WorkflowStateMachine: ~Copyable {
             active.nextConditionSequenceNumber += 1
             self = .init(state: .active(active))
             return sequenceNumber
+        case .removedFromCache(let removed):
+            // Nothing is stored or sent under this number anymore.
+            self = .init(state: .removedFromCache(removed))
+            return 0
         }
     }
 
@@ -235,6 +295,10 @@ struct WorkflowStateMachine: ~Copyable {
             active.nextChildWorkflowSequenceNumber += 1
             self = .init(state: .active(active))
             return sequenceNumber
+        case .removedFromCache(let removed):
+            // Nothing is stored or sent under this number anymore.
+            self = .init(state: .removedFromCache(removed))
+            return 0
         }
     }
 
@@ -245,6 +309,10 @@ struct WorkflowStateMachine: ~Copyable {
             active.nextExternalSignalSequenceNumber += 1
             self = .init(state: .active(active))
             return sequenceNumber
+        case .removedFromCache(let removed):
+            // Nothing is stored or sent under this number anymore.
+            self = .init(state: .removedFromCache(removed))
+            return 0
         }
     }
 
@@ -255,6 +323,10 @@ struct WorkflowStateMachine: ~Copyable {
             active.nextExternalCancelSequenceNumber += 1
             self = .init(state: .active(active))
             return sequenceNumber
+        case .removedFromCache(let removed):
+            // Nothing is stored or sent under this number anymore.
+            self = .init(state: .removedFromCache(removed))
+            return 0
         }
     }
 
@@ -263,6 +335,8 @@ struct WorkflowStateMachine: ~Copyable {
         case .active(var active):
             active.randomNumberGenerator = .init(seed: seed)
             self = .init(state: .active(active))
+        case .removedFromCache:
+            fatalError("Internal inconsistency: Randomness seed updated after the workflow was removed from the cache")
         }
     }
 
@@ -271,6 +345,10 @@ struct WorkflowStateMachine: ~Copyable {
         case .active(var active):
             let randomNumber = active.randomNumberGenerator.next()
             self = .init(state: .active(active))
+            return randomNumber
+        case .removedFromCache(var removed):
+            let randomNumber = removed.randomNumberGenerator.next()
+            self = .init(state: .removedFromCache(removed))
             return randomNumber
         }
     }
@@ -296,51 +374,67 @@ struct WorkflowStateMachine: ~Copyable {
                 active.currentDeploymentVersion = nil
             }
             self = .init(state: .active(active))
+        case .removedFromCache:
+            fatalError("Internal inconsistency: Activation received after the workflow was removed from the cache")
         }
     }
 
-    mutating func forceCancelOutstandingContinuations() {
+    /// Removes the workflow from the cache.
+    ///
+    /// Resumes every outstanding continuation with ``WorkflowRemovedFromCacheError``, and every await after this
+    /// fails right away with the same error.
+    mutating func removeFromCache() {
         switch consume self.state {
-        case .active(var active):
-            let error = WorkflowRemovedFromCacheError()
-
+        case .active(let active):
             let activityContinuations = active.activityContinuations
-            active.activityContinuations.removeAll()
+            let waitConditionContinuations = active.waitConditionContinuations
+            let timerContinuations = active.timerContinuations
+            let childWorkflowStartContinuations = active.childWorkflowStartContinuations
+            let externalWorkflowSignalContinuations = active.externalWorkflowSignalContinuations
+            let externalWorkflowCancelContinuations = active.externalWorkflowCancelContinuations
+
+            // Transition first, so that whatever runs from here on sees the workflow as removed.
+            self = .init(
+                state: .removedFromCache(
+                    .init(
+                        isReplaying: active.isReplaying,
+                        now: active.now,
+                        continueAsNewSuggested: active.continueAsNewSuggested,
+                        suggestContinueAsNewReasons: active.suggestContinueAsNewReasons,
+                        currentHistoryLength: active.currentHistoryLength,
+                        currentHistorySize: active.currentHistorySize,
+                        patchesNotified: active.patchesNotified,
+                        patchesMemoized: active.patchesMemoized,
+                        memo: active.memo,
+                        searchAttributes: active.searchAttributes,
+                        currentDetails: active.currentDetails,
+                        currentDeploymentVersion: active.currentDeploymentVersion,
+                        randomNumberGenerator: active.randomNumberGenerator
+                    )
+                )
+            )
+
+            let error = WorkflowRemovedFromCacheError()
             for continuation in activityContinuations {
                 continuation.value.resume(throwing: error)
             }
-
-            let waitConditionContinuations = active.waitConditionContinuations
-            active.waitConditionContinuations.removeAll()
             for continuation in waitConditionContinuations {
                 continuation.value.1?.resume(throwing: error)
             }
-
-            let timerContinuations = active.timerContinuations
-            active.timerContinuations.removeAll()
             for continuation in timerContinuations {
                 continuation.value.resume(throwing: error)
             }
-
-            let childWorkflowStartContinuations = active.childWorkflowStartContinuations
-            active.childWorkflowStartContinuations.removeAll()
             for continuation in childWorkflowStartContinuations {
                 continuation.value.1.resume(throwing: error)
             }
-
-            let externalWorkflowSignalContinuations = active.externalWorkflowSignalContinuations
-            active.externalWorkflowSignalContinuations.removeAll()
             for continuation in externalWorkflowSignalContinuations {
                 continuation.value.resume(throwing: error)
             }
-
-            let externalWorkflowCancelContinuations = active.externalWorkflowCancelContinuations
-            active.externalWorkflowCancelContinuations.removeAll()
             for continuation in externalWorkflowCancelContinuations {
                 continuation.value.resume(throwing: error)
             }
-
-            self = .init(state: .active(active))
+        case .removedFromCache:
+            fatalError("Internal inconsistency: Workflow removed from the cache twice")
         }
     }
 
@@ -369,6 +463,17 @@ struct WorkflowStateMachine: ~Copyable {
 
             self = .init(state: .active(active))
             return patched
+        case .removedFromCache(var removed):
+            // Answers as the active state would, without recording a marker since no command is sent anymore.
+            if let patched = removed.patchesMemoized[id] {
+                self = .init(state: .removedFromCache(removed))
+                return patched
+            }
+
+            let patched = !removed.isReplaying || removed.patchesNotified.contains(id)
+            removed.patchesMemoized[id] = patched
+            self = .init(state: .removedFromCache(removed))
+            return patched
         }
     }
 
@@ -377,6 +482,8 @@ struct WorkflowStateMachine: ~Copyable {
         case .active(var active):
             active.patchesNotified.insert(id)
             self = .init(state: .active(active))
+        case .removedFromCache:
+            fatalError("Internal inconsistency: Patch notified after the workflow was removed from the cache")
         }
     }
 
@@ -405,6 +512,9 @@ struct WorkflowStateMachine: ~Copyable {
             )
             active.timerContinuations[sequenceNumber] = continuation
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
+            continuation.resume(throwing: WorkflowRemovedFromCacheError())
         }
     }
 
@@ -418,6 +528,8 @@ struct WorkflowStateMachine: ~Copyable {
 
             self = .init(state: .active(active))
             return continuation
+        case .removedFromCache:
+            fatalError("Internal inconsistency: Timer fired after the workflow was removed from the cache")
         }
     }
 
@@ -439,6 +551,10 @@ struct WorkflowStateMachine: ~Copyable {
 
             self = .init(state: .active(active))
             return continuation
+        case .removedFromCache(let removed):
+            // Every timer was resumed on removal.
+            self = .init(state: .removedFromCache(removed))
+            return nil
         }
     }
 
@@ -450,6 +566,8 @@ struct WorkflowStateMachine: ~Copyable {
                 ActiveHandlerEntry(name: name, updateId: updateId, unfinishedPolicy: unfinishedPolicy)
             )
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
         }
     }
 
@@ -469,6 +587,8 @@ struct WorkflowStateMachine: ~Copyable {
                 }
             }
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
         }
     }
 
@@ -476,6 +596,9 @@ struct WorkflowStateMachine: ~Copyable {
         switch self.state {
         case .active(let active):
             return active.numberOfActiveHandlers == 0
+        case .removedFromCache:
+            // Handlers aren't tracked anymore, they can only unwind.
+            return true
         }
     }
 
@@ -485,6 +608,9 @@ struct WorkflowStateMachine: ~Copyable {
         case .active(let active):
             return active.activeHandlerEntries
                 .filter { $0.unfinishedPolicy == .warnAndAbandon }
+        case .removedFromCache:
+            // A workflow that is removed from the cache doesn't finish, so there's nothing to warn about.
+            return []
         }
     }
 
@@ -498,6 +624,10 @@ struct WorkflowStateMachine: ~Copyable {
             active.waitConditionContinuations[id] = (condition, nil)
             self = .init(state: .active(active))
             return id
+        case .removedFromCache(let removed):
+            // The condition is never checked again, `storeConditionContinuation` fails the wait right away.
+            self = .init(state: .removedFromCache(removed))
+            return 0
         }
     }
 
@@ -515,6 +645,11 @@ struct WorkflowStateMachine: ~Copyable {
             // There is no condition stored which means we already got cancelled
             self = .init(state: .active(active))
             return continuation
+        case .removedFromCache(let removed):
+            // Resumed here rather than returned, since `uncancellableCondition` requires `nil`.
+            self = .init(state: .removedFromCache(removed))
+            continuation.resume(throwing: WorkflowRemovedFromCacheError())
+            return nil
         }
     }
 
@@ -526,6 +661,10 @@ struct WorkflowStateMachine: ~Copyable {
             let continuation = active.waitConditionContinuations.removeValue(forKey: id)
             self = .init(state: .active(active))
             return continuation?.1
+        case .removedFromCache(let removed):
+            // Every wait condition was resumed on removal, and later ones are never stored.
+            self = .init(state: .removedFromCache(removed))
+            return nil
         }
     }
 
@@ -572,6 +711,9 @@ struct WorkflowStateMachine: ~Copyable {
                 }
             )
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
+            continuation.resume(throwing: WorkflowRemovedFromCacheError())
         }
     }
 
@@ -600,6 +742,8 @@ struct WorkflowStateMachine: ~Copyable {
             )
 
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
         }
     }
 
@@ -612,6 +756,8 @@ struct WorkflowStateMachine: ~Copyable {
             let maybeContinuation = active.activityContinuations.removeValue(forKey: resolveActivity.seq)
             self = .init(state: .active(active))
             return maybeContinuation
+        case .removedFromCache:
+            fatalError("Internal inconsistency: Activity resolved after the workflow was removed from the cache")
         }
     }
 
@@ -619,6 +765,8 @@ struct WorkflowStateMachine: ~Copyable {
         switch self.state {
         case .active(let active):
             return active.waitConditionContinuations.mapValues { $0.0 }
+        case .removedFromCache:
+            return [:]
         }
     }
 
@@ -633,6 +781,8 @@ struct WorkflowStateMachine: ~Copyable {
             }
             self = .init(state: .active(active))
             return continuation
+        case .removedFromCache:
+            fatalError("Internal inconsistency: Wait condition resumed after the workflow was removed from the cache")
         }
     }
 
@@ -650,6 +800,8 @@ struct WorkflowStateMachine: ~Copyable {
                 }
             )
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
         }
     }
 
@@ -665,6 +817,8 @@ struct WorkflowStateMachine: ~Copyable {
                 }
             )
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
         }
     }
 
@@ -680,6 +834,8 @@ struct WorkflowStateMachine: ~Copyable {
                 }
             )
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
         }
     }
 
@@ -695,6 +851,8 @@ struct WorkflowStateMachine: ~Copyable {
                 }
             )
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
         }
     }
 
@@ -710,6 +868,8 @@ struct WorkflowStateMachine: ~Copyable {
                 }
             )
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
         }
     }
 
@@ -760,6 +920,9 @@ struct WorkflowStateMachine: ~Copyable {
             active.childWorkflowStartContinuations[sequenceNumber] = (workflowID, continuation)
             active.childWorkflowResultStates[sequenceNumber] = state
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
+            continuation.resume(throwing: WorkflowRemovedFromCacheError())
         }
     }
 
@@ -784,6 +947,8 @@ struct WorkflowStateMachine: ~Copyable {
             )
 
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
         }
     }
 
@@ -798,6 +963,8 @@ struct WorkflowStateMachine: ~Copyable {
 
             self = .init(state: .active(active))
             return (workflowID, continuation)
+        case .removedFromCache:
+            fatalError("Internal inconsistency: Child workflow start resolved after the workflow was removed from the cache")
         }
     }
 
@@ -812,6 +979,8 @@ struct WorkflowStateMachine: ~Copyable {
 
             self = .init(state: .active(active))
             return state
+        case .removedFromCache:
+            fatalError("Internal inconsistency: Child workflow resolved after the workflow was removed from the cache")
         }
     }
 
@@ -840,6 +1009,9 @@ struct WorkflowStateMachine: ~Copyable {
             active.externalWorkflowSignalContinuations[sequenceNumber] = continuation
 
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
+            continuation.resume(throwing: WorkflowRemovedFromCacheError())
         }
     }
 
@@ -855,6 +1027,8 @@ struct WorkflowStateMachine: ~Copyable {
             )
 
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
         }
     }
 
@@ -869,6 +1043,8 @@ struct WorkflowStateMachine: ~Copyable {
 
             self = .init(state: .active(active))
             return continuation
+        case .removedFromCache:
+            fatalError("Internal inconsistency: External workflow signal resolved after the workflow was removed from the cache")
         }
     }
 
@@ -903,6 +1079,9 @@ struct WorkflowStateMachine: ~Copyable {
             active.externalWorkflowSignalContinuations[sequenceNumber] = continuation
 
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
+            continuation.resume(throwing: WorkflowRemovedFromCacheError())
         }
     }
 
@@ -931,6 +1110,9 @@ struct WorkflowStateMachine: ~Copyable {
             active.externalWorkflowCancelContinuations[sequenceNumber] = continuation
 
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
+            continuation.resume(throwing: WorkflowRemovedFromCacheError())
         }
     }
 
@@ -945,48 +1127,57 @@ struct WorkflowStateMachine: ~Copyable {
 
             self = .init(state: .active(active))
             return continuation
+        case .removedFromCache:
+            fatalError("Internal inconsistency: External workflow cancel resolved after the workflow was removed from the cache")
         }
     }
 
     func isReplaying() -> Bool {
         switch state {
         case .active(let active): active.isReplaying
+        case .removedFromCache(let removed): removed.isReplaying
         }
     }
 
     func now() -> Date {
         switch state {
         case .active(let active): active.now
+        case .removedFromCache(let removed): removed.now
         }
     }
 
     func continueAsNewSuggested() -> Bool {
         switch state {
         case .active(let active): active.continueAsNewSuggested
+        case .removedFromCache(let removed): removed.continueAsNewSuggested
         }
     }
 
     func suggestContinueAsNewReasons() -> [SuggestContinueAsNewReason] {
         switch state {
         case .active(let active): active.suggestContinueAsNewReasons
+        case .removedFromCache(let removed): removed.suggestContinueAsNewReasons
         }
     }
 
     func currentHistorySize() -> Int {
         switch state {
         case .active(let active): active.currentHistorySize
+        case .removedFromCache(let removed): removed.currentHistorySize
         }
     }
 
     func currentHistoryLength() -> Int {
         switch state {
         case .active(let active): active.currentHistoryLength
+        case .removedFromCache(let removed): removed.currentHistoryLength
         }
     }
 
     func currentDeploymentVersion() -> DeploymentVersion? {
         switch state {
         case .active(let active): active.currentDeploymentVersion
+        case .removedFromCache(let removed): removed.currentDeploymentVersion
         }
     }
 
@@ -999,6 +1190,8 @@ struct WorkflowStateMachine: ~Copyable {
                 }
             )
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
         }
     }
 
@@ -1011,6 +1204,8 @@ struct WorkflowStateMachine: ~Copyable {
                 }
             )
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
         }
     }
 
@@ -1020,6 +1215,8 @@ struct WorkflowStateMachine: ~Copyable {
         switch self.state {
         case .active(let active):
             return active.memo
+        case .removedFromCache(let removed):
+            return removed.memo
         }
     }
 
@@ -1043,6 +1240,12 @@ struct WorkflowStateMachine: ~Copyable {
                 }
             )
             self = .init(state: .active(active))
+        case .removedFromCache(var removed):
+            // Applied locally so that `memo()` reads it back, but no longer sent.
+            for (key, value) in memo {
+                removed.memo[key] = value
+            }
+            self = .init(state: .removedFromCache(removed))
         }
     }
 
@@ -1051,6 +1254,8 @@ struct WorkflowStateMachine: ~Copyable {
         case .active(var active):
             active.memo = memo
             self = .init(state: .active(active))
+        case .removedFromCache:
+            fatalError("Internal inconsistency: Memo set after the workflow was removed from the cache")
         }
     }
 
@@ -1061,6 +1266,8 @@ struct WorkflowStateMachine: ~Copyable {
         case .active(var active):
             active.searchAttributes = searchAttributes
             self = .init(state: .active(active))
+        case .removedFromCache:
+            fatalError("Internal inconsistency: Search attributes set after the workflow was removed from the cache")
         }
     }
 
@@ -1068,6 +1275,8 @@ struct WorkflowStateMachine: ~Copyable {
         switch state {
         case .active(let active):
             return active.searchAttributes
+        case .removedFromCache(let removed):
+            return removed.searchAttributes
         }
     }
 
@@ -1083,6 +1292,10 @@ struct WorkflowStateMachine: ~Copyable {
                 }
             )
             self = .init(state: .active(active))
+        case .removedFromCache(var removed):
+            // Applied locally so that `searchAttributes()` reads it back, but no longer sent.
+            removed.searchAttributes.upsert(with: searchAttributes)
+            self = .init(state: .removedFromCache(removed))
         }
     }
 
@@ -1091,6 +1304,7 @@ struct WorkflowStateMachine: ~Copyable {
     func currentDetails() -> String? {
         switch state {
         case .active(let active): active.currentDetails
+        case .removedFromCache(let removed): removed.currentDetails
         }
     }
 
@@ -1099,6 +1313,9 @@ struct WorkflowStateMachine: ~Copyable {
         case .active(var active):
             active.currentDetails = currentDetails
             self = .init(state: .active(active))
+        case .removedFromCache(var removed):
+            removed.currentDetails = currentDetails
+            self = .init(state: .removedFromCache(removed))
         }
     }
 
@@ -1113,6 +1330,8 @@ struct WorkflowStateMachine: ~Copyable {
                 }
             )
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
         }
     }
 
@@ -1127,6 +1346,8 @@ struct WorkflowStateMachine: ~Copyable {
                 }
             )
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
         }
     }
 
@@ -1135,6 +1356,8 @@ struct WorkflowStateMachine: ~Copyable {
         case .active(var active):
             active.activationFailure = failure
             self = .init(state: .active(active))
+        case .removedFromCache(let removed):
+            self = .init(state: .removedFromCache(removed))
         }
     }
 
@@ -1154,6 +1377,8 @@ struct WorkflowStateMachine: ~Copyable {
             active.activationFailure = nil
             self = .init(state: .active(active))
             return .failActivation(activationFailure)
+        case .removedFromCache:
+            fatalError("Internal inconsistency: Commands requested after the workflow was removed from the cache")
         }
     }
 }

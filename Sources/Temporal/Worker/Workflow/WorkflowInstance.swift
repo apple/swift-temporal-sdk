@@ -207,8 +207,10 @@ struct WorkflowInstance: Sendable {
             // In some cases an activity may not be resolved (non-deterministic error
             // when replaying for a query). We can't leave a dangling cancellation
             // otherwise the task group will never return.
+            // Removing it from the cache also makes every await from now on fail right away, e.g. cleanup code
+            // inside a cancellation shield, since no activation will resolve it either.
             Self.$isOnWorkflowInstance.withValue(true) {
-                stateMachine.forceCancelOutstandingContinuations()
+                stateMachine.removeFromCache()
             }
 
             // There might be outstanding continuations for wait conditions, activities, etc.. The cancel
