@@ -172,6 +172,162 @@ struct WorkflowMacrosTests {
         #expect(expectedOutput == actualOutput)
     }
 
+    @Test
+    func workflowWithFailureErrorTypes() throws {
+        let (expectedOutput, _) = try parse(
+            """
+            struct Foo {
+
+                static var failureErrorTypes: [any Error.Type] {
+                    [FooError.self, BarError.self]
+                }
+
+                init(input: Input) {}
+            }
+
+            extension Foo: WorkflowDefinition {
+            }
+            """
+        )
+        let (actualOutput, _) = try parse(
+            """
+            @Workflow(failureErrorTypes: [FooError.self, BarError.self])
+            struct Foo {}
+            """
+        )
+        #expect(expectedOutput == actualOutput)
+    }
+
+    @Test(arguments: ["public", "package", "internal", "fileprivate"])
+    func namedWorkflowWithFailureErrorTypes(modifier: String) throws {
+        let (expectedOutput, _) = try parse(
+            """
+            \(modifier) struct Foo {
+
+                \(modifier) static var failureErrorTypes: [any Error.Type] {
+                    [FooError.self]
+                }
+
+                \(modifier) init(input: Input) {}
+            }
+
+            extension Foo: WorkflowDefinition {
+                \(modifier) static var name: String { "CustomName" }
+            }
+            """,
+            removeWhitespace: true
+        )
+        let (actualOutput, _) = try parse(
+            """
+            @Workflow(name: "CustomName", failureErrorTypes: [FooError.self])
+            \(modifier) struct Foo {}
+            """,
+            removeWhitespace: true
+        )
+        #expect(expectedOutput == actualOutput)
+    }
+
+    @Test(
+        arguments: [
+            (
+                "static let failureErrorTypes = [FooError.self]",
+                "failureErrorTypes: [any Error.Type] = [FooError.self]"
+            ),
+            (
+                "static var failureErrorTypes: [FooError.Type] { [FooError.self] }",
+                "[any Error.Type]"
+            ),
+            (
+                "static var failureErrorTypes: Array<FooError.Type> { [FooError.self] }",
+                "[any Error.Type]"
+            ),
+            (
+                "static var failureErrorTypes: [any FooError.Type] { [FooError.self] }",
+                "[any Error.Type]"
+            ),
+            (
+                "static let failureErrorTypes: [Foo.BarError.Type] = [Foo.BarError.self]",
+                "[any Error.Type]"
+            ),
+            (
+                "static var failureErrorTypes: Swift.Array<FooError.Type> { [FooError.self] }",
+                "[any Error.Type]"
+            ),
+            (
+                "static var failureErrorTypes: [(any Error).Type] { [(any Error).self] }",
+                "[any Error.Type]"
+            ),
+        ]
+    )
+    func failureErrorTypesWithoutErrorTypeArray(declaration: String, fixedNode: String) throws {
+        let (_, diagnostics) = try parse(
+            """
+            @Workflow
+            struct Foo {
+                \(declaration)
+            }
+            """
+        )
+        #expect(diagnostics.count == 1)
+        let diagnostic = try #require(diagnostics.first)
+        #expect(
+            diagnostic.message
+                == "'failureErrorTypes' must be declared as '[any Error.Type]', otherwise it doesn't satisfy the 'WorkflowDefinition' requirement and is ignored"
+        )
+        #expect(diagnostic.diagMessage.severity == .error)
+        #expect(diagnostic.fixIts.count == 1)
+        let fixIt = try #require(diagnostic.fixIts.first)
+        #expect(fixIt.message.message == "Declare 'failureErrorTypes' as '[any Error.Type]'")
+        guard case .replace(_, let newNode) = try #require(fixIt.changes.first) else {
+            Issue.record("Expected the fix-it to replace a node")
+            return
+        }
+        #expect(newNode.trimmedDescription == fixedNode)
+    }
+
+    @Test(
+        arguments: [
+            "static var failureErrorTypes: [any Error.Type] { [FooError.self] }",
+            "static var failureErrorTypes: [Error.Type] { [FooError.self] }",
+            "static var failureErrorTypes: Array<any Error.Type> { [FooError.self] }",
+            "static var failureErrorTypes: Array<Error.Type> { [FooError.self] }",
+            "static var failureErrorTypes: Swift.Array<any Error.Type> { [FooError.self] }",
+            "static let failureErrorTypes: [any Swift.Error.Type] = [FooError.self]",
+            "static let failureErrorTypes: [Swift.Error.Type] = [FooError.self]",
+            "static let failureErrorTypes: ErrorTypes = [FooError.self]",
+            "static let failureErrorTypes = [FooError.self] as [any Error.Type]",
+            "static let failureErrorTypes = [FooError.self as any Error.Type]",
+            "static let failureErrorTypes = sharedErrorTypes",
+            "var failureErrorTypes: [FooError.Type] { [FooError.self] }",
+            "static var otherErrorTypes: [FooError.Type] { [FooError.self] }",
+        ]
+    )
+    func failureErrorTypesWithoutDiagnostic(declaration: String) throws {
+        let (_, diagnostics) = try parse(
+            """
+            @Workflow
+            struct Foo {
+                \(declaration)
+            }
+            """
+        )
+        #expect(diagnostics.isEmpty)
+    }
+
+    @Test
+    func failureErrorTypesDeclaredAlongsideTheMacroArgument() throws {
+        // The compiler already reports the redeclaration.
+        let (_, diagnostics) = try parse(
+            """
+            @Workflow(failureErrorTypes: [FooError.self])
+            struct Foo {
+                static var failureErrorTypes: [FooError.Type] { [FooError.self] }
+            }
+            """
+        )
+        #expect(diagnostics.isEmpty)
+    }
+
     @Test(arguments: [nil, "public", "package", "internal", "fileprivate", "private"])
     func signal(modifier: String?) throws {
         let modifierPrefix = modifier.map { "\($0) " } ?? ""
