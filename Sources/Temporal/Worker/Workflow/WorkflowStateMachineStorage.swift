@@ -169,15 +169,16 @@ package final class WorkflowStateMachineStorage: @unchecked Sendable {
         try await withoutActuallyEscaping(condition, do: wait)
     }
 
-    func forceCancelOutstandingContinuations() {
-        stateMachine.forceCancelOutstandingContinuations()
+    func removeFromCache() {
+        stateMachine.removeFromCache()
     }
 
     func uncancellableCondition(_ condition: @escaping () -> Bool) async throws {
         let id = self.stateMachine.condition(condition)
         // The continuation cannot be cancelled by Task cancellation, but it can be terminated
-        // by workflow eviction (`forceCancelOutstandingContinuations`), which resumes pending
+        // by workflow eviction (`removeFromCache`), which resumes pending
         // continuations with `WorkflowRemovedFromCacheError`. Callers must handle that error.
+        // After the eviction, the state machine resumes the continuation itself and returns `nil`.
         try await withCheckedThrowingContinuation { continuation in
             let continuation = self.stateMachine.storeConditionContinuation(id: id, continuation: continuation)
             precondition(continuation == nil, "The continuation is uncancellable so it must not be returned here")
